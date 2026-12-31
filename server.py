@@ -40,6 +40,7 @@ PORT = int(os.getenv("PORT", "8000"))
 
 MAX_PAGES = 5
 MAX_NOTE_CHARS = 40_000
+MAX_DIAGNOSIS_VISITS = 30
 
 # Tool arguments and URLs can identify a patient, so they are never logged.
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(message)s")
@@ -48,6 +49,15 @@ log = logging.getLogger("epic-mcp")
 
 
 # --------------------------------------------------------------------------- FHIR client
+
+
+def error_codes(r: httpx.Response) -> str:
+    """Only the codes from an error reply. Its text could identify a patient, so it is not logged."""
+    try:
+        issues = r.json().get("issue", [])
+        return ", ".join(c["code"] for i in issues for c in i.get("details", {}).get("coding", []) if c.get("code"))
+    except (ValueError, AttributeError, TypeError):
+        return ""
 
 
 class FHIRClient:
@@ -131,7 +141,7 @@ class FHIRClient:
                 f"Epic refused access (HTTP {r.status_code}). Check that this API is selected for the app."
             )
         if r.status_code >= 400:
-            log.error("FHIR request failed: HTTP %s", r.status_code)
+            log.error("FHIR request failed: HTTP %s, error codes: %s", r.status_code, error_codes(r) or "none given")
             raise ToolError(f"The FHIR server returned an error (HTTP {r.status_code}).")
         if "json" in r.headers.get("content-type", ""):
             return r.json()
@@ -400,19 +410,60 @@ async def get_clinical_note(patient_id: str, note_id: str) -> dict[str, Any]:
     return out
 
 
+async def visit_diagnoses(pid: str) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Return (diagnoses made at visits, True if some were left out, True if some could not be read).
+    Epic's search for these needs the visit as well as the patient, so there is one search per visit."""
+    try:
+        visits, cut = await fhir.search("Encounter", {"patient": pid})
+    except ToolError:
+        return [], False, True
+    visits.sort(key=lambda e: e.get("period", {}).get("start", ""), reverse=True)
+    limit = asyncio.Semaphore(5)
+
+    async def one(visit_id: str) -> tuple[list[dict[str, Any]], bool]:
+        async with limit:
+            return await fhir.search(
+                "Condition", {"patient": pid, "encounter": visit_id, "category": "encounter-diagnosis"}
+            )
+
+    ids = [e["id"] for e in visits if e.get("id")]
+    answers = await asyncio.gather(*(one(i) for i in ids[:MAX_DIAGNOSIS_VISITS]), return_exceptions=True)
+    rows: list[dict[str, Any]] = []
+    cut, failed = cut or len(ids) > MAX_DIAGNOSIS_VISITS, False
+    for answer in answers:
+        if isinstance(answer, ToolError):
+            failed = True
+        elif isinstance(answer, BaseException):
+            raise answer
+        else:
+            rows += answer[0]
+            cut = cut or answer[1]
+    return rows, cut, failed
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def get_conditions(patient_id: str) -> dict[str, Any]:
-    """Get a patient's recorded conditions, such as diabetes or hypertension, with status and dates."""
+    """Get a patient's recorded conditions, such as diabetes or hypertension, with status and dates.
+    The source says if each one is on the problem list or was a diagnosis made at a visit."""
     pid = check_id(patient_id, "patient_id")
-    params = {"patient": pid}
-    if FHIR_AUTH != "none":
-        params["category"] = "problem-list-item"
-    found, more = await fhir.search("Condition", params)
+    visits_failed = False
+    if FHIR_AUTH == "none":  # dummy-data servers often do not set the category
+        rows, more = await fhir.search("Condition", {"patient": pid})
+        pairs = [(text_of(c.get("category")) or "", c) for c in rows]
+    else:
+        rows, more = await fhir.search("Condition", {"patient": pid, "category": "problem-list-item"})
+        visit_rows, cut, visits_failed = await visit_diagnoses(pid)
+        more = more or cut
+        pairs = [("problem list", c) for c in rows] + [("visit diagnosis", c) for c in visit_rows]
+    found: dict[str, tuple[str, dict[str, Any]]] = {}
+    for source, c in pairs:
+        found.setdefault(c.get("id", ""), (source, c))
     items = [
         compact(
             {
                 "condition_id": c.get("id"),
                 "condition": text_of(c.get("code")),
+                "source": source,
                 "clinical_status": code_of(c.get("clinicalStatus")),
                 "verification": code_of(c.get("verificationStatus")),
                 "onset": c.get("onsetDateTime") or c.get("onsetPeriod", {}).get("start") or c.get("onsetString"),
@@ -421,16 +472,20 @@ async def get_conditions(patient_id: str) -> dict[str, Any]:
                 "encounter_id": ref_id(c.get("encounter")),
             }
         )
-        for c in found
+        for source, c in found.values()
         if code_of(c.get("verificationStatus")) not in ("entered-in-error", "refuted")
     ]
-    return result(pid, "conditions", items, more)
+    out = result(pid, "conditions", items, more)
+    if visits_failed:
+        out["warning"] = "Some or all visit diagnoses could not be read, so this list may be incomplete."
+    return out
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_medications(patient_id: str) -> dict[str, Any]:
     """Get a patient's medication orders, current and past, with status, dose instructions and order
-    date. Check the status: only 'active' orders are current."""
+    date. Orders that are not 'active' are past. An 'active' order can be out of date, so check its
+    dates and say if it may no longer be in use."""
     pid = check_id(patient_id, "patient_id")
     found, more = await fhir.search("MedicationRequest", {"patient": pid})
     items = [
@@ -550,7 +605,10 @@ async def check(mrn: str) -> None:
     ):
         try:
             out = await tool(pid)
-            print(f"{label}: {out['count']}{' or more' if 'warning' in out else ''}")
+            print(f"{label}: {out['count']}{'  WARNING: ' + out['warning'] if 'warning' in out else ''}")
+            if tool is get_conditions:
+                for c in out["conditions"]:
+                    print(f"  - {c.get('condition')} ({c.get('source')})")
             if tool is list_clinical_notes:
                 notes = out
         except ToolError as e:
